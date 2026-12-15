@@ -320,9 +320,11 @@ function view_model(model_name) {
 	if (nsfw_filter && g_model_data[model_name].tags && g_model_data[model_name].tags.has("nsfw")) {
 		popup.getElementsByTagName("img")[0].classList.add("nsfw_big");
 		popup.getElementsByTagName("canvas")[0].classList.add("nsfw_big");
+		popup.getElementsByClassName("recolor")[0].classList.add("nsfw_big");
 	} else {
 		popup.getElementsByTagName("img")[0].classList.remove("nsfw_big");
 		popup.getElementsByTagName("canvas")[0].classList.remove("nsfw_big");
+		popup.getElementsByClassName("recolor")[0].classList.remove("nsfw_big");
 	}
 	
 	let select = popup.getElementsByClassName("animations")[0];
@@ -332,6 +334,8 @@ function view_model(model_name) {
 	canvas.style.height = "" + renderHeight + "px";
 	img.style.width = "" + renderWidth + "px";
 	img.style.height = "" + renderHeight + "px";
+	popup.getElementsByClassName("recolor")[0].style.width = "" + renderWidth + "px";
+	popup.getElementsByClassName("recolor")[0].style.height = "" + renderHeight + "px";
 	details.style.height = "" + renderHeight + "px";
 	
 	img.onload = function() {
@@ -343,6 +347,7 @@ function view_model(model_name) {
 	}
 	
 	popup.getElementsByClassName("hd_setting")[0].style.display = "none";
+	reset_model_colors();
 	
 	g_model_was_loaded = false;
 	fetchJSONFile(repo_url + model_path + model_name + ".json", function(data) {
@@ -350,6 +355,10 @@ function view_model(model_name) {
 		g_view_model_data = data;
 		
 		update_model_details();
+		
+		if (data["colorable"]) {
+			setup_model_colors(model_name, repo_url);
+		}
 		
 		if (document.getElementById("3d_on").checked) {
 			let t_model = data["t_model"] ? model_name + "t.mdl" : "";
@@ -371,6 +380,272 @@ function view_model(model_name) {
 	var popup = document.getElementById("model-popup");
 	popup.getElementsByClassName("readme")[0].textContent = "???";
 	popup.getElementsByClassName("readme")[0].setAttribute("title", "This model does not come with a readme file.");
+}
+
+// Color sliders: recolors the preview image like the game recolors the model's textures.
+// The model's mask image says which pixels are in the top color's palette range (red) and the
+// bottom color's (green). Masks that were shrunk have blended values at the edges, used as weights.
+var g_colors = null; // { base: ImageData, idx: Int32Array, top: Float32Array, bottom: Float32Array }
+var g_colors_gen = 0;
+var g_colors_pending = false;
+var g_colorable = false; // the model has textures the game recolors
+
+// a port of xash3d-fwgs's Image_PaletteHueReplace: sets the hue, keeping the saturation and value
+function hue_replace(r, g, b, color) {
+	let hue = color * (360 / 255);
+	let maxcol = Math.max(r, g, b);
+	let mincol = Math.min(r, g, b);
+	if (maxcol == 0)
+		return [r, g, b];
+
+	let val = maxcol;
+	let sat = (maxcol - mincol) / maxcol;
+	mincol = val * (1 - sat);
+
+	if (hue <= 120) {
+		b = mincol;
+		if (hue < 60) {
+			r = val;
+			g = mincol + hue * (val - mincol) / (120 - hue);
+		} else {
+			g = val;
+			r = mincol + (120 - hue) * (val - mincol) / hue;
+		}
+	} else if (hue <= 240) {
+		r = mincol;
+		if (hue < 180) {
+			g = val;
+			b = mincol + (hue - 120) * (val - mincol) / (240 - hue);
+		} else {
+			b = val;
+			g = mincol + (240 - hue) * (val - mincol) / (hue - 120);
+		}
+	} else {
+		g = mincol;
+		if (hue < 300) {
+			b = val;
+			r = mincol + (hue - 240) * (val - mincol) / (360 - hue);
+		} else {
+			r = val;
+			b = mincol + (360 - hue) * (val - mincol) / (hue - 240);
+		}
+	}
+	return [r, g, b];
+}
+
+function load_cors_image(url) {
+	return new Promise((resolve, reject) => {
+		let img = new Image();
+		img.crossOrigin = "anonymous";
+		img.onload = () => resolve(img);
+		img.onerror = reject;
+		img.src = url;
+	});
+}
+
+function reset_model_colors() {
+	g_colors_gen++;
+	g_colors = null;
+	g_colorable = false;
+	let popup = document.getElementById("model-popup");
+	popup.classList.remove("has_colors");
+	popup.getElementsByClassName("color_setting")[0].classList.add("hidden");
+	popup.getElementsByClassName("recolor")[0].classList.add("hidden");
+	for (let slider of popup.querySelectorAll(".color_setting input[type=range]")) {
+		slider.value = 0;
+	}
+	for (let num of popup.querySelectorAll(".color_setting input[type=number]")) {
+		num.value = 0;
+	}
+	update_model_command();
+	send_model_colors();
+}
+
+// the console command that gives the player this model with these colors
+function update_model_command() {
+	let popup = document.getElementById("model-popup");
+	let top = popup.getElementsByClassName("topcolor")[0].value;
+	let bottom = popup.getElementsByClassName("bottomcolor")[0].value;
+	let name = /[\s;]/.test(g_view_model_name) ? '"' + g_view_model_name + '"' : g_view_model_name;
+	popup.getElementsByClassName("model_command")[0].value =
+		"model " + name + "; topcolor " + top + "; bottomcolor " + bottom;
+}
+
+// the top and bottom colors. The game always applies them, so the preview does too.
+function get_model_colors() {
+	let popup = document.getElementById("model-popup");
+	return [
+		parseInt(popup.getElementsByClassName("topcolor")[0].value),
+		parseInt(popup.getElementsByClassName("bottomcolor")[0].value)
+	];
+}
+
+// the 3D renderer recolors the model's textures like the game does. It keeps the colors for the
+// next model it loads, so this is also called when the colors are reset.
+function send_model_colors() {
+	if (!hlms_is_ready)
+		return;
+	Module.ccall('set_colors', null, ['number', 'number'], get_model_colors(), {async: true});
+}
+
+// loads the model's mask for the preview image, and shows the sliders
+function setup_model_colors(model_name, repo_url) {
+	reset_model_colors();
+	g_colorable = true;
+	update_color_visibility();
+	let gen = g_colors_gen;
+	let path = repo_url + g_model_path + encodeURIComponent(model_name) + "/" + encodeURIComponent(model_name);
+
+	Promise.all([load_cors_image(path + "_large.png"), load_cors_image(path + "_mask.png")]).then(([image, mask]) => {
+		if (gen != g_colors_gen)
+			return;
+
+		let w = image.naturalWidth;
+		let h = image.naturalHeight;
+		let canvas = document.getElementById("model-popup").getElementsByClassName("recolor")[0];
+		canvas.width = w;
+		canvas.height = h;
+		let ctx = canvas.getContext("2d");
+		ctx.drawImage(image, 0, 0);
+		let base = ctx.getImageData(0, 0, w, h);
+
+		// the mask may be bigger than the image, if the thumbnails were made from a bigger render
+		let mcanvas = document.createElement("canvas");
+		mcanvas.width = w;
+		mcanvas.height = h;
+		let mctx = mcanvas.getContext("2d");
+		mctx.imageSmoothingQuality = "high";
+		mctx.drawImage(mask, 0, 0, w, h);
+		let mpix = mctx.getImageData(0, 0, w, h).data;
+
+		let idx = [];
+		let top = [];
+		let bottom = [];
+		for (let i = 0; i < w*h; i++) {
+			let a = mpix[i*4 + 3] / 255;
+			let t = mpix[i*4] / 255 * a;
+			let b = mpix[i*4 + 1] / 255 * a;
+			if (t + b < 0.02 || base.data[i*4 + 3] == 0)
+				continue;
+			idx.push(i);
+			top.push(t);
+			bottom.push(b);
+		}
+		if (idx.length == 0)
+			return; // no colorable textures are visible in the preview
+
+		g_colors = {
+			base: base,
+			idx: Int32Array.from(idx),
+			top: Float32Array.from(top),
+			bottom: Float32Array.from(bottom),
+			drawn: false // the canvas still has the unrecolored image
+		};
+		recolor_model();
+	}).catch(() => {}); // no mask for this model
+}
+
+// The 3D renderer recolors any colorable model. The preview image can only be recolored where its
+// mask shows colorable textures.
+function update_color_visibility() {
+	let popup = document.getElementById("model-popup");
+	let is3d = document.getElementById("3d_on").checked;
+	let show = is3d ? g_colorable : !!g_colors;
+	popup.classList.toggle("has_colors", show);
+	popup.getElementsByClassName("color_setting")[0].classList.toggle("hidden", !show);
+
+	let drawn = g_colors && g_colors.drawn;
+	popup.getElementsByClassName("recolor")[0].classList.toggle("hidden", !(show && !is3d && drawn));
+}
+
+function recolor_model() {
+	if (g_colors_pending)
+		return;
+	g_colors_pending = true;
+
+	requestAnimationFrame(() => {
+		g_colors_pending = false;
+		send_model_colors();
+		if (!g_colors)
+			return;
+
+		let popup = document.getElementById("model-popup");
+		let [topColor, bottomColor] = get_model_colors();
+
+		let src = g_colors.base.data;
+		let out = new ImageData(new Uint8ClampedArray(src), g_colors.base.width, g_colors.base.height);
+		let dst = out.data;
+		for (let k = 0; k < g_colors.idx.length; k++) {
+			let p = g_colors.idx[k] * 4;
+			let r = src[p], g = src[p+1], b = src[p+2];
+			let wt = g_colors.top[k];
+			let wb = g_colors.bottom[k];
+			let keep = Math.max(0, 1 - wt - wb);
+			let nr = r*keep, ng = g*keep, nb = b*keep;
+			if (wt > 0) {
+				let c = hue_replace(r, g, b, topColor);
+				nr += c[0]*wt; ng += c[1]*wt; nb += c[2]*wt;
+			}
+			if (wb > 0) {
+				let c = hue_replace(r, g, b, bottomColor);
+				nr += c[0]*wb; ng += c[1]*wb; nb += c[2]*wb;
+			}
+			dst[p] = nr;
+			dst[p+1] = ng;
+			dst[p+2] = nb;
+		}
+
+		popup.getElementsByClassName("recolor")[0].getContext("2d").putImageData(out, 0, 0);
+		g_colors.drawn = true;
+		update_color_visibility();
+	});
+}
+
+function init_model_colors() {
+	let popup = document.getElementById("model-popup");
+	for (let name of ["topcolor", "bottomcolor"]) {
+		let slider = popup.getElementsByClassName(name)[0];
+		let num = popup.getElementsByClassName(name + "_num")[0];
+
+		slider.addEventListener("input", function() {
+			num.value = this.value;
+			update_model_command();
+			recolor_model();
+		});
+
+		num.addEventListener("input", function() {
+			let val = parseInt(this.value);
+			if (isNaN(val))
+				return; // still typing
+			val = Math.max(0, Math.min(255, val));
+			slider.value = val;
+			update_model_command();
+			recolor_model();
+		});
+		num.addEventListener("change", function() {
+			this.value = slider.value; // show the clamped value, or undo an empty field
+		});
+	}
+
+	let command = popup.getElementsByClassName("model_command")[0];
+	command.addEventListener("focus", function() {
+		this.select();
+	});
+
+	let copyBut = popup.getElementsByClassName("copy_command")[0];
+	copyBut.addEventListener("click", function() {
+		let done = () => {
+			copyBut.textContent = "Copied!";
+			setTimeout(() => { copyBut.textContent = "Copy"; }, 1500);
+		};
+		if (navigator.clipboard && window.isSecureContext) {
+			navigator.clipboard.writeText(command.value).then(done);
+		} else {
+			command.select();
+			if (document.execCommand("copy"))
+				done();
+		}
+	});
 }
 
 function download_model() {	
@@ -523,6 +798,7 @@ function hlms_ready() {
 	can_load_new_model = true;
 	hlms_is_ready = true;
 	console.log("Model viewer is ready");
+	send_model_colors(); // the renderer starts with the models' own colors
 	hlms_do_queued_action();
 	
 	// GLFW will disable backspace and enter otherwise (WTF?)
@@ -955,8 +1231,12 @@ function handle_resize(event) {
 	canvas.style.height = "" + renderHeight + "px";
 	img.style.width = "" + renderWidth + "px";
 	img.style.height = "" + renderHeight + "px";
+	popup.getElementsByClassName("recolor")[0].style.width = "" + renderWidth + "px";
+	popup.getElementsByClassName("recolor")[0].style.height = "" + renderHeight + "px";
 	details.style.width = "calc(100% - " + renderWidth + "px)";
 	details.style.height = "" + renderHeight + "px";
+	// the controls are positioned in the popup, not the details, so they need their own limit
+	popup.getElementsByClassName("model-controls")[0].style.maxWidth = "calc(100% - " + (renderWidth + 40) + "px)";
 };
 
 function handle_3d_toggle() {
@@ -980,6 +1260,8 @@ function handle_3d_toggle() {
 		
 		Module.ccall('pause', null, ["number"], [1], {async: true});
 	}
+	
+	update_color_visibility();
 }
 
 function get_model_base_name(name) {
@@ -1371,6 +1653,7 @@ document.addEventListener("DOMContentLoaded",function() {
 	document.getElementById("wireframe").onchange = function() {
 		Module.ccall('set_wireframe', null, ["number"], [this.checked ? 1 : 0], {async: true});
 	};
+	init_model_colors();
 	document.getElementById("filter_ver").onchange = function() {
 		var use_groups = document.getElementById("filter_group").checked;
 		apply_filters(use_groups && g_group_filter.length == 0);

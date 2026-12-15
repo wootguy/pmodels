@@ -118,6 +118,7 @@
 			<div class="render">
 				<img/>
 				<canvas id="canvas" oncontextmenu="event.preventDefault()"></canvas>
+				<canvas class="recolor hidden"></canvas>
 				
 				<div class="loader"></div>
 				<h2 class="loader-text">Loading (<span class="load-percent">0</span>%)</h2>
@@ -154,8 +155,12 @@ This may not match the release date of the model. Whenever a model is downloaded
 					</div>
 					<input type="checkbox" id="wireframe">
 					<label for="wireframe" title="Outline polygon edges">Wireframe</label>
-					<br>
-					<span>Sequence: </span> <select class="animations"></select>					
+					<div class="sequence_setting"><span>Sequence: </span> <select class="animations"></select></div>					
+					<div class="color_setting hidden">
+						<div title="Previews the in-game color settings (topcolor and bottomcolor)."><span>Top color:</span><input type="range" class="topcolor" min="0" max="255" value="0"><input type="number" class="topcolor_num" min="0" max="255" value="0"></div>
+						<div title="Previews the in-game color settings (topcolor and bottomcolor)."><span>Bottom color:</span><input type="range" class="bottomcolor" min="0" max="255" value="0"><input type="number" class="bottomcolor_num" min="0" max="255" value="0"></div>
+						<div class="color_command"><input type="text" class="model_command" readonly><button class="copy_command">Copy</button><span class="help_tip" data-tip="Copy this command and paste it into your console in-game to set your appearance.">?</span></div>
+					</div>
 				</div>
 			</div>
 		</div>

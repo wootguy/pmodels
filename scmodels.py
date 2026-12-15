@@ -1,6 +1,6 @@
 # sudo apt install libglew-dev libosmesa-dev pngcrush
 
-import sys, os, shutil, collections, json, subprocess, stat, hashlib, traceback, time
+import sys, os, shutil, collections, json, subprocess, stat, hashlib, traceback, time, threading, concurrent.futures
 from datetime import datetime
 from glob import glob
 from io import StringIO
@@ -290,21 +290,64 @@ def check_for_broken_models():
 		else:
 			print("Missing model: %s" % model_name)
 
-def generate_info_json(model_name, mdl_path, output_path):
+def generate_info_json(model_name, mdl_path, output_path, cwd=None):
 	data = {}
 	output = ''
 	
-	if os.path.exists(output_path):
-		os.remove(output_path)
+	if os.path.exists(os.path.join(cwd or '', output_path)):
+		os.remove(os.path.join(cwd or '', output_path))
 	
 	try:
 		args = [modelguy_path, 'info', mdl_path, output_path]
-		output = subprocess.check_output(args)
+		output = subprocess.check_output(args, cwd=cwd)
 	except Exception as e:
 		output = e
 		print(e)
 
-def update_models(work_path, skip_existing=True, skip_on_error=False, errors_only=True, info_only=False, update_master_json=False):
+# Generates the info json and/or thumbnails for a single model.
+# Thread-safe: uses absolute paths and passes cwd to subprocesses instead of chdir'ing.
+# Returns True on success, False if an error occurred.
+def generate_model_data(model_name, model_dir, skip_existing, info_only):
+	mdl_path = model_name + ".mdl"
+	render_path = model_name + "000.png"
+	info_json_path = model_name + ".json"
+	
+	def abspath(p):
+		return os.path.join(model_dir, p)
+	
+	thumbnails_generated = all(os.path.isfile(abspath("%s_%s.png" % (model_name, t))) for t in ['tiny', 'small', 'large'])
+	
+	try:
+		if (not os.path.isfile(abspath(info_json_path)) or not skip_existing):
+			print("Generating info json: %s" % model_name)
+			generate_info_json(model_name, mdl_path, info_json_path, cwd=model_dir)
+		
+		if ((not thumbnails_generated or not skip_existing) and not info_only):
+			print("Rendering thumbnails: %s" % model_name)
+			
+			with open(os.devnull, 'w') as devnull:
+				null_stdout = None if debug_render else devnull
+				args = [modelguy_path, 'image', mdl_path, "1000x1600", render_path, '-mask']
+				subprocess.check_call(args, stdout=null_stdout, cwd=model_dir)
+
+				def create_thumbnail(name, size, posterize_colors):
+					final_path = "./%s_%s.png" % (model_name, name)
+					subprocess.check_call([magick_path, "./" + render_path, "-resize", size, "-posterize", posterize_colors, '-type', 'truecolormatte', final_path], stdout=null_stdout, cwd=model_dir)
+					subprocess.check_call([pngcrush_path, "-ow", "-s", final_path], stdout=null_stdout, cwd=model_dir)
+
+				create_thumbnail("large", "500x800", "255")
+				create_thumbnail("small", "125x200", "16")
+				create_thumbnail("tiny", "20x32", "8")
+				
+				os.remove(abspath(render_path))
+	except Exception as e:
+		print("ERROR (%s): %s" % (model_name, e))
+		traceback.print_exc()
+		return False
+	
+	return True
+
+def update_models(work_path, skip_existing=True, skip_on_error=False, errors_only=True, info_only=False, update_master_json=False, threads=1):
 	global master_json
 	global master_json_name
 	global hash_json_name
@@ -319,19 +362,14 @@ def update_models(work_path, skip_existing=True, skip_on_error=False, errors_onl
 	all_dirs = get_sorted_dirs(work_path)
 	total_dirs = len(all_dirs)
 	
-	list_file = None
-	if update_master_json:
-		list_file = open(database_dir + "/model_names.txt","w") 
 	failed_models = []
 	longname_models = []
 	
-	hash_json = {}
-	
+	# Phase 1 (sequential): fix up names/case problems. These functions rely on chdir.
+	valid_models = []  # (model_name, absolute model dir)
 	for idx, dir in enumerate(all_dirs):
 		model_name = dir
 		print("IDX: %s / %s: %s                  " % (idx, total_dirs-1, model_name), end='\r')
-		
-		#garg.mdl build/asdf 1000x1600 0 1 1
 		
 		if len(dir) > 22:
 			longname_models.append(dir)
@@ -346,123 +384,110 @@ def update_models(work_path, skip_existing=True, skip_on_error=False, errors_onl
 			if not skip_on_error:
 				model_name = dir = fix_case_sensitivity_problems(dir, mdl_path, bmp_path, work_path)
 				mdl_path = model_name + ".mdl"
-				bmp_path = model_name + ".bmp"
 		
 		if not os.path.isfile(mdl_path):
 			model_name = dir = handle_renamed_model(dir, work_path)
 			mdl_path = model_name + ".mdl"
-			bmp_path = model_name + ".bmp"
 			if not os.path.isfile(mdl_path):
+				os.chdir(start_dir)
 				continue
 		
-		if errors_only:
-			continue
-		
-		mdl_path = model_name + ".mdl"
-		bmp_path = model_name + ".bmp"
-		render_path = model_name + "000.png"
-		
-		info_json_path = model_name + ".json"
-		tiny_thumb = model_name + "_tiny.png"
-		small_thumb = model_name + "_small.png"
-		large_thumb = model_name + "_large.png"
-		
-		thumbnails_generated = os.path.isfile(tiny_thumb) and os.path.isfile(small_thumb) and os.path.isfile(large_thumb)
-		
-		anything_updated = False
-		broken_model = False
-		
-		try:
-			if (not os.path.isfile(info_json_path) or not skip_existing):
-				print("\nGenerating info json...")
-				anything_updated = True
-				generate_info_json(model_name, mdl_path, info_json_path)
-			else:
-				pass #print("Info json already generated")
-			
-			if ((not thumbnails_generated or not skip_existing) and not info_only):
-				print("\nRendering hi-rez image...")
-				anything_updated = True
-				
-				with open(os.devnull, 'w') as devnull:
-					args = [modelguy_path, 'image', mdl_path, "1000x1600", render_path]
-					null_stdout=None if debug_render else devnull
-					subprocess.check_call(args, stdout=null_stdout)
-
-					def create_thumbnail(name, size, posterize_colors):
-						print("Creating %s thumbnail..." % name)
-						final_path = "./%s_%s.png" % (model_name, name)
-						subprocess.check_call([magick_path, "./" + render_path, "-resize", size, "-posterize", posterize_colors, '-type', 'truecolormatte', final_path], stdout=null_stdout)
-						subprocess.check_call([pngcrush_path, "-ow", "-s", final_path], stdout=null_stdout)
-
-					create_thumbnail("large", "500x800", "255")
-					create_thumbnail("small", "125x200", "16")
-					create_thumbnail("tiny", "20x32", "8")
-					
-					os.remove(render_path)
-			else:
-				pass #print("Thumbnails already generated")
-		except Exception as e:
-			print(e)
-			traceback.print_exc()
-			failed_models.append(model_name)
-			broken_model = True
-			anything_updated = False
-			if not skip_on_error:
-				sys.exit()
-				
-		if update_master_json:
-			list_file.write("%s\n" % model_name)
-		
-		if update_master_json:
-			filter_dat = {}
-			
-			if os.path.isfile(info_json_path):
-				with open(info_json_path) as f:
-					json_dat = f.read()
-					infoJson = json.loads(json_dat, object_pairs_hook=collections.OrderedDict)
-					
-					totalPolys = 0
-					totalPolysLd = 0
-					hasLdModel = False
-					for body in infoJson["bodies"]:
-						models = body["models"]
-						polys = int(models[0]["polys"])
-						
-						if len(models) > 1:
-							hasLdModel = True
-							totalPolysLd += polys
-							polys = int(models[len(models)-1]["polys"])
-							totalPolys += polys
-						else:
-							totalPolys += polys
-					
-					filter_dat['polys'] = totalPolys
-					#filter_dat['polys_ld'] = totalPolysLd
-					filter_dat['size'] = infoJson["size"]
-					filter_dat['date'] = infoJson["date"]
-					
-					flags = 0
-					if broken_model:
-						flags |= FL_CRASH_MODEL
-					filter_dat['flags'] = flags
-					
-					hash = infoJson['md5']
-					if hash not in hash_json:
-						hash_json[hash] = [model_name]
-					else:
-						hash_json[hash].append(model_name)
-					
-			master_json[model_name] = filter_dat
-			
 		os.chdir(start_dir)
-			
+		valid_models.append((model_name, os.path.abspath(os.path.join(work_path, dir))))
+	
+	os.chdir(start_dir)
+	
+	if errors_only:
+		valid_models = []
+	
+	# Phase 2: generate info jsons and thumbnails (optionally multi-threaded)
+	broken_models = set()
+	total = len(valid_models)
+	
+	if threads <= 1:
+		for idx, (model_name, model_dir) in enumerate(valid_models):
+			print("IDX: %s / %s: %s                  " % (idx, total-1, model_name), end='\r')
+			if not generate_model_data(model_name, model_dir, skip_existing, info_only):
+				failed_models.append(model_name)
+				broken_models.add(model_name)
+				if not skip_on_error:
+					sys.exit()
+	else:
+		print("\nGenerating model data with %d threads..." % threads)
+		print_lock = threading.Lock()
+		completed = 0
+		with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
+			futures = {executor.submit(generate_model_data, name, mdir, skip_existing, info_only): name for name, mdir in valid_models}
+			try:
+				for future in concurrent.futures.as_completed(futures):
+					model_name = futures[future]
+					completed += 1
+					with print_lock:
+						print("Finished %s / %s: %s" % (completed, total, model_name))
+					if not future.result():
+						failed_models.append(model_name)
+						broken_models.add(model_name)
+						if not skip_on_error:
+							for f in futures:
+								f.cancel()
+							sys.exit()
+			except KeyboardInterrupt:
+				for f in futures:
+					f.cancel()
+				raise
+	
+	# Phase 3 (sequential): update master json
 	if update_master_json:
+		hash_json = {}
+		with open(database_dir + "/model_names.txt", "w") as list_file:
+			for model_name, model_dir in valid_models:
+				list_file.write("%s\n" % model_name)
+				
+				filter_dat = {}
+				info_json_path = os.path.join(model_dir, model_name + ".json")
+				
+				if os.path.isfile(info_json_path):
+					with open(info_json_path) as f:
+						json_dat = f.read()
+						infoJson = json.loads(json_dat, object_pairs_hook=collections.OrderedDict)
+						
+						totalPolys = 0
+						totalPolysLd = 0
+						hasLdModel = False
+						for body in infoJson["bodies"]:
+							models = body["models"]
+							polys = int(models[0]["polys"])
+							
+							if len(models) > 1:
+								hasLdModel = True
+								totalPolysLd += polys
+								polys = int(models[len(models)-1]["polys"])
+								totalPolys += polys
+							else:
+								totalPolys += polys
+						
+						filter_dat['polys'] = totalPolys
+						#filter_dat['polys_ld'] = totalPolysLd
+						filter_dat['size'] = infoJson["size"]
+						filter_dat['date'] = infoJson["date"]
+						
+						flags = 0
+						if model_name in broken_models:
+							flags |= FL_CRASH_MODEL
+						filter_dat['flags'] = flags
+						
+						hash = infoJson['md5']
+						if hash not in hash_json:
+							hash_json[hash] = [model_name]
+						else:
+							hash_json[hash].append(model_name)
+				
+				master_json[model_name] = filter_dat
+		
 		with open(master_json_name, 'w') as outfile:
 			json.dump(master_json, outfile)
 		with open(hash_json_name, 'w') as outfile:
 			json.dump(hash_json, outfile)
-		list_file.close()
 	
 	print("\nFinished!")
 	
@@ -865,12 +890,6 @@ def install_new_models(new_versions_mode=False):
 	if os.path.exists(blacklist_path):
 		with open(blacklist_path, "r") as f:
 			blacklisted = f.read().splitlines()
-			
-	crash_models = set()
-	if os.path.exists('crash_models.txt'):
-		with open(database_dir + "/crash_models.txt", "r") as update_list:
-			for line in update_list.readlines():
-				crash_models.add(line.lower().strip())
 	
 	# First generate info jsons, if needed
 	print("-- Generating info JSONs for new models")
@@ -899,10 +918,6 @@ def install_new_models(new_versions_mode=False):
 			any_dups = True
 			
 			primary_name = model_hashes[hash][0].lower()
-			if primary_name in crash_models:
-				print("ERROR: %s is a crash model" % install_hashes[hash])
-				any_dups = True
-			
 			for alt in install_hashes[hash]:
 				alt = alt.lower()
 				if alt == primary_name:
@@ -1316,7 +1331,8 @@ if len(args) == 0 or (len(args) == 1 and args[0].lower() == 'help'):
 	print("Available commands:")
 	print("update - generate thumbnails and info jsons for any new models, and updates model lists.")
 	print("regen - regenerates info jsons for every model")
-	print("regen_full - regenerates info jsons AND thumbnails for all models (will take hours)")
+	print("regen_full [threads] - regenerates info jsons AND thumbnails for all models (will take hours)")
+	print("                       [threads] = number of models to process in parallel (default 1)")
 	print("rename <a> <b> - rename model <a> to <b>")
 	print("rename_fast <a> <b> - skips the update so you can rename multiple models quickly.")
 	print("                      but you have to remember to run update afterwards.")
@@ -1349,7 +1365,14 @@ if len(args) > 0:
 	elif args[0].lower() == 'regen':
 		update_models(models_path,skip_existing=False, skip_on_error=True, errors_only=False, info_only=True, update_master_json=True)
 	elif args[0].lower() == 'regen_full':
-		update_models(models_path,skip_existing=False, skip_on_error=True, errors_only=False, info_only=False, update_master_json=True)
+		threads = 1
+		if len(args) > 1:
+			try:
+				threads = max(1, int(args[1]))
+			except ValueError:
+				print("Invalid thread count: %s" % args[1])
+				sys.exit(1)
+		update_models(models_path,skip_existing=False, skip_on_error=True, errors_only=False, info_only=False, update_master_json=True, threads=threads)
 	elif args[0].lower() == 'list':
 		create_list_file()
 	elif args[0].lower() == 'dup':
