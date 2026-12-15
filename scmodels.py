@@ -307,9 +307,9 @@ def generate_info_json(model_name, mdl_path, output_path, cwd=None):
 # Generates the info json and/or thumbnails for a single model.
 # Thread-safe: uses absolute paths and passes cwd to subprocesses instead of chdir'ing.
 # Returns True on success, False if an error occurred.
-def generate_model_data(model_name, model_dir, skip_existing, info_only):
+def generate_model_data(model_name, model_dir, skip_existing, info_only, parallel=False):
 	mdl_path = model_name + ".mdl"
-	render_path = model_name + "000.png"
+	render_path = model_name + "000.pam" # uncompressed, because PNG encoding is slow
 	info_json_path = model_name + ".json"
 	
 	def abspath(p):
@@ -330,21 +330,36 @@ def generate_model_data(model_name, model_dir, skip_existing, info_only):
 				args = [modelguy_path, 'image', mdl_path, "1000x1600", render_path, '-mask']
 				subprocess.check_call(args, stdout=null_stdout, cwd=model_dir)
 
-				def create_thumbnail(name, size, posterize_colors):
-					final_path = "./%s_%s.png" % (model_name, name)
-					subprocess.check_call([magick_path, "./" + render_path, "-resize", size, "-posterize", posterize_colors, '-type', 'truecolormatte', final_path], stdout=null_stdout, cwd=model_dir)
-					subprocess.check_call([pngcrush_path, "-ow", "-s", final_path], stdout=null_stdout, cwd=model_dir)
+				# One ImageMagick call makes every thumbnail from the render, so it is only read once.
+				# Each one is resized from the full render, as if made by a separate call.
+				thumbnails = [("large", "500x800", "255"), ("small", "125x200", "16"), ("tiny", "20x32", "8")]
+				final_paths = ["./%s_%s.png" % (model_name, name) for name, size, colors in thumbnails]
+				magick_args = [magick_path, "./" + render_path, '-type', 'truecolormatte']
+				for i, (name, size, colors) in enumerate(thumbnails):
+					resize = ["-resize", size, "-posterize", colors]
+					if i < len(thumbnails) - 1:
+						magick_args += ["(", "+clone"] + resize + ["-write", final_paths[i], "+delete", ")"]
+					else:
+						magick_args += resize + [final_paths[i]]
 
-				create_thumbnail("large", "500x800", "255")
-				create_thumbnail("small", "125x200", "16")
-				create_thumbnail("tiny", "20x32", "8")
-				
-				os.remove(abspath(render_path))
+				# The models are already processed in parallel, so ImageMagick's own threads only compete
+				env = dict(os.environ, MAGICK_THREAD_LIMIT="1") if parallel else None
+				subprocess.check_call(magick_args, stdout=null_stdout, cwd=model_dir, env=env)
+
+				for final_path in final_paths:
+					# Method 7 is nearly always pngcrush's best one, and trying them all is slow
+					subprocess.check_call([pngcrush_path, "-ow", "-s", "-m", "7", final_path], stdout=null_stdout, cwd=model_dir)
 	except Exception as e:
 		print("ERROR (%s): %s" % (model_name, e))
 		traceback.print_exc()
 		return False
-	
+	finally:
+		# the full size render is big (~6 MB), so don't leave it behind if a step failed
+		try:
+			os.remove(abspath(render_path))
+		except FileNotFoundError:
+			pass
+
 	return True
 
 def update_models(work_path, skip_existing=True, skip_on_error=False, errors_only=True, info_only=False, update_master_json=False, threads=1):
@@ -417,7 +432,7 @@ def update_models(work_path, skip_existing=True, skip_on_error=False, errors_onl
 		print_lock = threading.Lock()
 		completed = 0
 		with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
-			futures = {executor.submit(generate_model_data, name, mdir, skip_existing, info_only): name for name, mdir in valid_models}
+			futures = {executor.submit(generate_model_data, name, mdir, skip_existing, info_only, True): name for name, mdir in valid_models}
 			try:
 				for future in concurrent.futures.as_completed(futures):
 					model_name = futures[future]
